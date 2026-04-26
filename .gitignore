@@ -1,0 +1,59 @@
+# Environment files - NEVER commit these
+.env
+.env.local
+.env.*.local
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+venv/
+.venv/
+env/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-error.log*
+
+# MLflow / data
+mlruns/
+mlflow.db
+*.db
+charts/
+medivoice_mlflow_dashboard.html
+mlflow_ui.log
+
+# Local storage
+backend/local_storage/
+
+# AWS
+.aws/
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# Logs
+*.log
+logs/
+
+# SSH keys
+*.pem
+*.key

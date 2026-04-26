@@ -1,0 +1,345 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Prescription Voice Assistant - AWS Infrastructure (Free Tier)
+  S3 bucket, DynamoDB table, Lambda function, API Gateway, IAM roles, CloudWatch
+
+# ============================================================
+# ALL RESOURCES ARE AWS FREE TIER ELIGIBLE:
+# - S3: 5GB storage, 20K GET, 2K PUT requests/month
+# - DynamoDB: 25GB storage, 25 RCU/WCU (on-demand has free tier too)
+# - Lambda: 1M requests, 400K GB-seconds/month
+# - API Gateway: 1M API calls/month (first 12 months)
+# - CloudWatch: 5GB log ingestion, 10 custom metrics
+# ============================================================
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: prescription-voice-assistant
+  Environment:
+    Type: String
+    Default: dev
+
+Resources:
+
+  # ─── S3 Bucket: Prescription Image Storage ───
+  PrescriptionImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-images-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldPrescriptions
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ─── DynamoDB Table: Prescription Data ───
+  PrescriptionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-prescriptions'
+      BillingMode: PAY_PER_REQUEST  # Free tier: 25 RCU/WCU
+      AttributeDefinitions:
+        - AttributeName: prescription_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: prescription_id
+          KeyType: HASH
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ─── IAM Role for Lambda ───
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: !Sub '${ProjectName}-lambda-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # S3 Access
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub '${PrescriptionImagesBucket.Arn}/*'
+              # DynamoDB Access
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                Resource: !GetAtt PrescriptionsTable.Arn
+              # Textract Access
+              - Effect: Allow
+                Action:
+                  - textract:DetectDocumentText
+                  - textract:AnalyzeDocument
+                Resource: '*'
+
+  # ─── Lambda Function: OCR Processor ───
+  OCRProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-ocr-processor'
+      Runtime: python3.12
+      Handler: ocr_processor.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256  # Free tier: 400K GB-seconds
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import uuid
+          import re
+          from datetime import datetime
+
+          textract = boto3.client('textract')
+          dynamodb = boto3.resource('dynamodb')
+          s3 = boto3.client('s3')
+
+          COMMON_MEDICINES = [
+              "paracetamol", "acetaminophen", "ibuprofen", "amoxicillin", "azithromycin",
+              "metformin", "amlodipine", "atorvastatin", "omeprazole", "pantoprazole",
+              "cetirizine", "loratadine", "diclofenac", "aspirin", "ciprofloxacin",
+              "doxycycline", "prednisone", "prednisolone", "metoprolol", "losartan",
+              "lisinopril", "gabapentin", "tramadol", "clopidogrel", "warfarin",
+              "levothyroxine", "insulin", "salbutamol", "montelukast", "vitamin",
+              "calcium", "iron", "folic acid", "multivitamin", "antacid",
+          ]
+
+          def extract_medicines(text):
+              medicines = []
+              lines = text.split('\n')
+              dosage_pattern = re.compile(r'(\d+\s*(?:mg|ml|mcg|g))', re.IGNORECASE)
+              for line in lines:
+                  line_lower = line.lower()
+                  for med_name in COMMON_MEDICINES:
+                      if med_name in line_lower:
+                          dosage_match = dosage_pattern.search(line)
+                          medicines.append({
+                              'name': med_name.title(),
+                              'dosage': dosage_match.group(1) if dosage_match else '',
+                              'frequency': '',
+                              'instructions': '',
+                              'timing': '',
+                          })
+                          break
+              return medicines
+
+          def lambda_handler(event, context):
+              # Handle S3 trigger
+              if 'Records' in event:
+                  record = event['Records'][0]
+                  bucket = record['s3']['bucket']['name']
+                  key = record['s3']['object']['key']
+
+                  # Get image from S3
+                  response = textract.detect_document_text(
+                      Document={'S3Object': {'Bucket': bucket, 'Name': key}}
+                  )
+
+                  lines = []
+                  for block in response.get('Blocks', []):
+                      if block['BlockType'] == 'LINE':
+                          lines.append(block['Text'])
+                  raw_text = '\n'.join(lines)
+
+                  # Parse medicines
+                  medicines = extract_medicines(raw_text)
+
+                  # Extract prescription ID from key
+                  parts = key.split('/')
+                  prescription_id = parts[1] if len(parts) > 1 else str(uuid.uuid4())
+
+                  # Save to DynamoDB
+                  table_name = bucket.replace('-images-', '-prescriptions-').rsplit('-', 1)[0] + '-prescriptions'
+                  try:
+                      table = dynamodb.Table(table_name)
+                      table.put_item(Item={
+                          'prescription_id': prescription_id,
+                          'raw_text': raw_text,
+                          'medicines': medicines,
+                          'patient_name': '',
+                          'doctor_name': '',
+                          'date': '',
+                          'additional_instructions': '',
+                          'image_url': f's3://{bucket}/{key}',
+                          'created_at': datetime.now().isoformat(),
+                      })
+                  except Exception as e:
+                      print(f"DynamoDB save failed: {e}")
+
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'prescription_id': prescription_id,
+                          'medicine_count': len(medicines),
+                          'raw_text_length': len(raw_text),
+                      })
+                  }
+
+              # Handle direct API invocation
+              return {
+                  'statusCode': 200,
+                  'body': json.dumps({'message': 'OCR Processor ready'})
+              }
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PrescriptionsTable
+          BUCKET_NAME: !Ref PrescriptionImagesBucket
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ─── S3 → Lambda Trigger Permission ───
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OCRProcessorFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt PrescriptionImagesBucket.Arn
+
+  # ─── API Gateway: REST API ───
+  PrescriptionAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-api'
+      Description: Prescription Voice Assistant API
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway - /prescriptions resource
+  PrescriptionsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref PrescriptionAPI
+      ParentId: !GetAtt PrescriptionAPI.RootResourceId
+      PathPart: prescriptions
+
+  # API Gateway - POST method
+  PrescriptionsPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref PrescriptionAPI
+      ResourceId: !Ref PrescriptionsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OCRProcessorFunction.Arn}/invocations'
+
+  # API Gateway Lambda Permission
+  APIGatewayLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OCRProcessorFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PrescriptionAPI}/*'
+
+  # API Gateway Deployment
+  APIDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: PrescriptionsPostMethod
+    Properties:
+      RestApiId: !Ref PrescriptionAPI
+
+  # API Gateway Stage
+  APIStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref PrescriptionAPI
+      DeploymentId: !Ref APIDeployment
+      StageName: !Ref Environment
+      # Logging disabled — requires CloudWatch Logs role in account settings
+      # MethodSettings:
+      #   - HttpMethod: '*'
+      #     ResourcePath: '/*'
+      #     LoggingLevel: INFO
+
+  # ─── CloudWatch Log Group ───
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-ocr-processor'
+      RetentionInDays: 14  # Free tier: 5GB ingestion
+
+  # ─── CloudWatch Alarm (monitoring) ───
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-lambda-errors'
+      AlarmDescription: Alert when Lambda function has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OCRProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  S3BucketName:
+    Description: S3 bucket for prescription images
+    Value: !Ref PrescriptionImagesBucket
+    Export:
+      Name: !Sub '${ProjectName}-bucket'
+
+  DynamoDBTableName:
+    Description: DynamoDB table for prescription data
+    Value: !Ref PrescriptionsTable
+    Export:
+      Name: !Sub '${ProjectName}-table'
+
+  APIEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${PrescriptionAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-api-url'
+
+  LambdaFunctionARN:
+    Description: Lambda function ARN
+    Value: !GetAtt OCRProcessorFunction.Arn
+
+  LambdaRoleARN:
+    Description: Lambda execution role ARN
+    Value: !GetAtt LambdaExecutionRole.Arn
