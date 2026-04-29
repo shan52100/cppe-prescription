@@ -10,8 +10,13 @@ services:
     env_file:
       - ./backend/.env.local
     environment:
-      - CORS_ORIGINS=http://localhost,http://localhost:80,http://localhost:5173
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost,http://localhost:80,http://localhost:5173}
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   # ─── Frontend: React + Vite (served by Nginx) ───
   frontend:
@@ -22,6 +27,11 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:80"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   # ─── Agent: LiveKit voice agent (Deepgram STT + Cerebras LLM + Cartesia/Anam TTS) ───
   agent:
@@ -32,3 +42,43 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+  # ─── Prometheus: Metrics scraper ───
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: pva-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+      - "--storage.tsdb.retention.time=15d"
+    restart: unless-stopped
+
+  # ─── Grafana: Monitoring dashboards ───
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: pva-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=medivoice123
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s:%(http_port)s/grafana/
+      - GF_SERVER_SERVE_FROM_SUB_PATH=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:

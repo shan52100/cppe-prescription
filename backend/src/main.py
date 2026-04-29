@@ -1,11 +1,14 @@
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_client import Counter, Histogram, Gauge
 
 from src.routes.prescription import router as prescription_router
 from src.routes.voice import router as voice_router
@@ -18,6 +21,23 @@ load_dotenv(".env")
 # Logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("main")
+
+# Custom Prometheus metrics
+prescriptions_processed = Counter(
+    "medivoice_prescriptions_processed_total",
+    "Total prescriptions processed",
+    ["ocr_mode", "status"],
+)
+ocr_latency = Histogram(
+    "medivoice_ocr_latency_seconds",
+    "OCR processing latency in seconds",
+    ["provider"],
+    buckets=[0.1, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0],
+)
+active_livekit_rooms = Gauge(
+    "medivoice_active_livekit_rooms",
+    "Number of active LiveKit rooms",
+)
 
 
 @asynccontextmanager
@@ -53,6 +73,13 @@ app.add_middleware(
 app.include_router(prescription_router)
 app.include_router(voice_router)
 app.include_router(livekit_router)
+
+# Prometheus metrics endpoint at /metrics
+Instrumentator(
+    should_group_status_codes=False,
+    should_ignore_untemplated=True,
+    excluded_handlers=["/metrics"],
+).instrument(app).expose(app)
 
 
 @app.get("/api/health")
