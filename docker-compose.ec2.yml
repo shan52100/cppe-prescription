@@ -1,0 +1,42 @@
+version: "3.8"
+
+# Minimal compose for EC2 t2.micro (1GB RAM)
+# Runs only backend + frontend + agent (no monitoring stack)
+
+services:
+  backend:
+    build: ./backend
+    container_name: pva-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./backend/.env.local
+    environment:
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost,http://localhost:80}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    mem_limit: 400m
+
+  frontend:
+    build: ./frontend
+    container_name: pva-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    mem_limit: 64m
+
+  agent:
+    build: ./agent
+    container_name: pva-agent
+    env_file:
+      - ./backend/.env.local
+    depends_on:
+      - backend
+    restart: unless-stopped
+    mem_limit: 300m

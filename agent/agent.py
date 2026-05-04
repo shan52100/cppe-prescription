@@ -1,7 +1,6 @@
 """
 Prescription Voice Assistant - LiveKit Agent
-Cerebras LLM + Deepgram STT + Silero VAD
-Mode: Anam Avatar (video+TTS) or Cartesia TTS (audio-only) — selected by room metadata
+Cerebras LLM + Deepgram STT + Silero VAD + Cartesia TTS
 """
 
 import asyncio
@@ -23,7 +22,7 @@ from livekit.agents import (  # noqa: E402
     WorkerOptions,
     cli,
 )
-from livekit.plugins import anam, deepgram, cartesia, silero  # noqa: E402
+from livekit.plugins import deepgram, cartesia, silero  # noqa: E402
 from livekit.plugins import openai as lk_openai  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -54,7 +53,6 @@ GREETING = (
 
 
 def build_instructions(prescription_data: dict | None = None) -> str:
-    """Build agent instructions, optionally including prescription context."""
     instructions = BASE_INSTRUCTIONS
 
     if prescription_data:
@@ -96,7 +94,6 @@ def build_instructions(prescription_data: dict | None = None) -> str:
 
 
 async def entrypoint(ctx: JobContext):
-    """Main agent entry point."""
     logger.info("Prescription agent starting...")
 
     await ctx.connect(auto_subscribe=AutoSubscribe.SUBSCRIBE_ALL)
@@ -105,100 +102,60 @@ async def entrypoint(ctx: JobContext):
     cerebras_api_key = os.environ.get("CEREBRAS_API_KEY")
     deepgram_api_key = os.environ.get("DEEPGRAM_API_KEY")
     cartesia_api_key = os.environ.get("CARTESIA_API_KEY")
-    anam_api_key = os.environ.get("ANAM_API_KEY")
-    anam_voice_id = os.environ.get("ANAM_VOICE_ID")
 
-    # Check room metadata for mode preference
-    room_metadata = ctx.room.metadata or ""
-    force_mode = ""
-    try:
-        meta = json.loads(room_metadata) if room_metadata else {}
-        force_mode = meta.get("agent_mode", "")
-    except json.JSONDecodeError:
-        pass
-
-    # VAD: Silero for voice activity detection
+    # VAD — permissive so normal speech is detected
     vad_instance = silero.VAD.load(
         min_speech_duration=0.05,
-        min_silence_duration=0.4,
+        min_silence_duration=0.5,
         prefix_padding_duration=0.3,
-        activation_threshold=0.45,
+        activation_threshold=0.15,
     )
 
-    # STT: Deepgram Nova 3
+    # STT — Deepgram Nova-3 with correct v1.5.6 parameters
     stt = deepgram.STT(
         api_key=deepgram_api_key,
         model="nova-3",
-        language="en",
+        language="en-US",
         smart_format=True,
+        interim_results=True,
+        endpointing_ms=800,
+        vad_events=True,
+        no_delay=True,
+        filler_words=False,
     )
 
-    # LLM: Cerebras (ultra-fast)
+    # LLM — Cerebras (ultra-fast inference)
     llm = lk_openai.LLM.with_cerebras(
         model="llama3.1-8b",
         api_key=cerebras_api_key,
         temperature=0.7,
     )
 
-    use_anam = False
-    session = None
+    # TTS — Cartesia Sonic-2
+    tts = cartesia.TTS(
+        api_key=cartesia_api_key,
+        model="sonic-2",
+        voice="71a7ad14-091c-4e8e-a314-022ece01c121",
+    )
+
     agent = Agent(instructions=build_instructions())
 
-    # --- Try Anam Avatar if requested or by default ---
-    if force_mode != "cartesia" and anam_api_key and anam_voice_id:
-        try:
-            avatar = anam.AvatarSession(
-                persona_config=anam.PersonaConfig(
-                    name="Medi",
-                    avatarId=anam_voice_id,
-                ),
-                api_key=anam_api_key,
-                api_url="https://api.anam.ai",
-            )
-            session = AgentSession(
-                stt=stt,
-                llm=llm,
-                vad=vad_instance,
-                turn_detection="vad",
-                allow_interruptions=True,
-                min_endpointing_delay=0.3,
-                max_endpointing_delay=2.0,
-                preemptive_generation=True,
-            )
-            await avatar.start(session, room=ctx.room)
-            use_anam = True
-            logger.info("Anam avatar started — video + TTS active")
-        except Exception as e:
-            logger.warning(f"Anam failed ({e}), falling back to Cartesia")
-            session = None
-            use_anam = False
+    # AgentSession with correct v1.5.6 turn_handling API
+    session = AgentSession(
+        stt=stt,
+        llm=llm,
+        tts=tts,
+        vad=vad_instance,
+        turn_handling={
+            "endpointing": {"min_delay": 0.4, "max_delay": 6.0},
+            "interruption": {"enabled": True, "mode": "vad"},
+            "preemptive_generation": {"enabled": True},
+        },
+    )
 
-    if not use_anam:
-        tts = cartesia.TTS(
-            api_key=cartesia_api_key,
-            model="sonic-2",
-            voice="71a7ad14-091c-4e8e-a314-022ece01c121",
-        )
-        session = AgentSession(
-            stt=stt,
-            llm=llm,
-            tts=tts,
-            vad=vad_instance,
-            turn_detection="vad",
-            allow_interruptions=True,
-            min_endpointing_delay=0.3,
-            max_endpointing_delay=2.0,
-            preemptive_generation=True,
-        )
-        logger.info("Using Cartesia TTS (audio-only)")
+    logger.info("Agent session created — Deepgram STT + Cerebras LLM + Cartesia TTS")
 
-    # Start agent
-    await session.start(agent=agent, room=ctx.room)
-
-    mode = "Anam video avatar" if use_anam else "Cartesia audio-only"
-    logger.info(f"Agent ready! Mode: {mode}")
-
-    # --- Listen for prescription data from frontend ---
+    # Listen for prescription data from frontend via LiveKit data channel
     @ctx.room.on("data_received")
     def on_data_received(data_packet):
         try:
@@ -210,49 +167,43 @@ async def entrypoint(ctx: JobContext):
                 med_count = len(prescription.get("medicines", []))
                 logger.info(f"Received prescription data: {med_count} medicines")
 
-                # Update agent instructions with prescription context
                 new_instructions = build_instructions(prescription)
                 agent.update_instructions(new_instructions)
                 logger.info("Agent instructions updated with prescription data")
 
-                # Proactively tell the user about their prescription
-                asyncio.ensure_future(_announce_prescription(session, prescription, use_anam))
+                asyncio.ensure_future(_announce_prescription(session, prescription))
 
         except Exception as e:
             logger.warning(f"Failed to process data message: {e}")
 
+    # Start the agent session
+    await session.start(agent=agent, room=ctx.room)
+    logger.info("Agent session started — ready to speak")
+
     # Greet the user
-    await asyncio.sleep(2)
+    await asyncio.sleep(1.5)
     try:
-        if use_anam:
-            await session.generate_reply(
-                instructions="Greet the user warmly. Introduce yourself as Medi, their prescription assistant. Tell them to upload a prescription image on the left side and you'll help them understand their medicines. Keep it short and friendly (2-3 sentences)."
-            )
-        else:
-            await session.say(GREETING, allow_interruptions=True)
+        await session.say(GREETING, allow_interruptions=True)
+        logger.info("Greeting delivered")
     except Exception as e:
         logger.warning(f"Greeting failed: {e}")
 
 
-async def _announce_prescription(session: AgentSession, prescription: dict, use_anam: bool):
-    """Proactively announce the prescription details after upload."""
-    await asyncio.sleep(1)
+async def _announce_prescription(session: AgentSession, prescription: dict):
+    await asyncio.sleep(0.8)
     try:
         meds = prescription.get("medicines", [])
         patient = prescription.get("patient_name", "")
         med_names = ", ".join(m.get("name", "") for m in meds[:5])
 
-        prompt = f"The patient just uploaded their prescription. "
+        prompt = "The patient just uploaded their prescription. "
         if patient:
             prompt += f"The patient's name is {patient}. "
         if meds:
             prompt += f"It contains {len(meds)} medicine(s): {med_names}. "
         prompt += "Briefly acknowledge the upload and summarize what you see — mention the medicine names. Ask if they have any questions about their prescription. Keep it to 2-3 sentences."
 
-        if use_anam:
-            await session.generate_reply(instructions=prompt)
-        else:
-            await session.generate_reply(instructions=prompt)
+        await session.generate_reply(instructions=prompt)
     except Exception as e:
         logger.warning(f"Prescription announcement failed: {e}")
 
